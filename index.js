@@ -9,10 +9,12 @@
  * as a constraint (a human can still mount one explicitly).
  * Notes and files are items stored in the plugin's storage domain. Mounted
  * files carry a sighting of the exact bytes the model last saw, so an
- * on-disk edit is noticed on the next step and re-injected in full. The full
- * guarded set enters the model surface through one `agent/pre-step` message
- * splice, which the agent loop logs as a durable `user/message` event, only
- * when no guarded message is visible; afterwards only changes arrive.
+ * on-disk edit is noticed on the next step as a one-line notice; the new body
+ * is delivered only when the model asks for it with `context_guard`'s
+ * `update_note` action. The full guarded set enters the model surface through
+ * one `agent/pre-step` message splice, which the agent loop logs as a durable
+ * `user/message` event, only when no guarded message is visible; afterwards
+ * only changes arrive.
  *
  * The Web drawer and the model tool share one set of operations. The tool is
  * the only model-facing entry point; the drawer is human-only and ignores the
@@ -48,7 +50,7 @@ export const POLICIES = Object.freeze(['ask', 'allow-mount', 'allow-unmount', 'a
 /** Closed explicit plan-choice vocabulary; absence means the auto rule applies. */
 export const PLAN_CHOICES = Object.freeze(['mounted', 'unmounted', 'auto'])
 /** Closed tool action vocabulary. */
-export const TOOL_ACTIONS = Object.freeze(['list', 'add_file', 'add_note', 'mount', 'unmount'])
+export const TOOL_ACTIONS = Object.freeze(['list', 'add_file', 'add_note', 'mount', 'unmount', 'update_note'])
 
 const DEFAULT_CONFIG = {
   /** Global switch; while true the plugin never injects. */
@@ -63,8 +65,14 @@ const DEFAULT_CONFIG = {
   defaultPolicy: 'ask',
   /** Auto-mount the newest plan once the Session has compacted. */
   autoMountLatestPlan: true,
-  /** Probe mounted files each step and re-inject one whose content changed on disk. */
-  refreshChangedFiles: true,
+  /**
+   * How a mounted file that changed on disk reaches the model. `notice` (the
+   * default) sends only a one-line notice; the model must call `context_guard`
+   * with `update_note` to receive the new body. `full` re-injects the body in
+   * full automatically, `off` skips probing entirely. Explicit `update_note`
+   * works in every mode.
+   */
+  refreshMode: 'notice',
   /** Foreground permission-question timeout in milliseconds. */
   askTimeoutMs: 120000,
   /** Allow file items whose absolute path is outside the Session workspace. */
@@ -88,9 +96,11 @@ const CONFIG_FIELD_LIMITS = {
  */
 export const DEPRECATED_CONFIG_FIELDS = Object.freeze([
   'maxCharsPerPlan', 'maxCharsPerFile', 'maxCharsPerNote', 'maxTotalChars',
+  'refreshChangedFiles',
 ])
 
-const CONFIG_BOOLEAN_FIELDS = ['disabled', 'toolEnabled', 'autoMountLatestPlan', 'allowOutsideWorkspace', 'refreshChangedFiles']
+const CONFIG_BOOLEAN_FIELDS = ['disabled', 'toolEnabled', 'autoMountLatestPlan', 'allowOutsideWorkspace']
+const CONFIG_ENUM_FIELDS = { defaultPolicy: POLICIES, refreshMode: Object.freeze(['notice', 'full', 'off']) }
 
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value)
 const isNonEmptyString = (value) => typeof value === 'string' && value.length > 0
@@ -135,6 +145,9 @@ const cloneRecord = (record) => ({
 export function applyPending(pending, change) {
   const next = clonePending(pending)
   const entry = { kind: change.kind, id: change.id, label: String(change.label).slice(0, 200) }
+  // An explicit update_note asks for the body once, even in notice mode where
+  // a disk-detected change would only name the file. Auto probes never set it.
+  if (change.explicitBody === true) entry.explicitBody = true
   if (change.action === 'added') {
     delete next.changed[change.key]
     delete next.removed[change.key]
@@ -192,12 +205,20 @@ export function validateConfig(value) {
     if (typeof raw !== 'boolean') pushIssue(`${field} must be a boolean`)
     else resolved[field] = raw
   }
-  if (record.defaultPolicy !== undefined) {
-    if (typeof record.defaultPolicy !== 'string' || !POLICIES.includes(record.defaultPolicy)) {
-      pushIssue(`defaultPolicy must be one of ${POLICIES.join(', ')}`)
+  for (const [field, vocabulary] of Object.entries(CONFIG_ENUM_FIELDS)) {
+    if (record[field] === undefined) continue
+    if (typeof record[field] !== 'string' || !vocabulary.includes(record[field])) {
+      pushIssue(`${field} must be one of ${vocabulary.join(', ')}`)
     } else {
-      resolved.defaultPolicy = record.defaultPolicy
+      resolved[field] = record[field]
     }
+  }
+  // Legacy alias: a profile row that still sets `refreshChangedFiles` keeps its
+  // old meaning, but an explicit `refreshMode` always wins. The alias itself is
+  // deprecated (accepted and ignored by the field sweep below), so it never
+  // becomes a config issue.
+  if (record.refreshChangedFiles !== undefined && record.refreshMode === undefined) {
+    resolved.refreshMode = record.refreshChangedFiles === true ? 'full' : 'off'
   }
   if (record.header !== undefined) {
     if (!isNonEmptyString(record.header) || record.header.length > 200) {
@@ -499,7 +520,9 @@ function normalizePending(raw) {
       if (key === '' || !isRecord(entry)) continue
       if (!PENDING_KINDS.has(entry.kind)) continue
       if (!isNonEmptyString(entry.id) || !isNonEmptyString(entry.label)) continue
-      pending[bucket][key] = { kind: entry.kind, id: entry.id, label: entry.label.slice(0, 200) }
+      const normalized = { kind: entry.kind, id: entry.id, label: entry.label.slice(0, 200) }
+      if (entry.explicitBody === true) normalized.explicitBody = true
+      pending[bucket][key] = normalized
     }
   }
   return pending
@@ -654,7 +677,7 @@ export function planAutoTransition(docs, record, config, sawCompaction) {
 
 /**
  * Decide a model action against the Session policy and the item lock.
- * `action` is `add` (new item, implies mount), `mount`, or `unmount`.
+ * `action` is `add` (new item, implies mount), `mount`, `update`, or `unmount`.
  * @returns `{ decision: 'allow'|'ask'|'deny', reason }`.
  */
 export function authorizeModelAction(record, action, item, config) {
@@ -666,7 +689,7 @@ export function authorizeModelAction(record, action, item, config) {
     return { decision: 'deny', reason: 'The Session permission mode denies all model changes to guarded context.' }
   }
   if (policy === 'allow-all') return { decision: 'allow', reason: '' }
-  const needsMount = action === 'add' || action === 'mount'
+  const needsMount = action === 'add' || action === 'mount' || action === 'update'
   if (policy === 'ask') {
     return { decision: 'ask', reason: 'The Session permission mode asks the user before model mount or unmount changes.' }
   }
@@ -729,6 +752,7 @@ export function validateToolArgs(args, config) {
     add_note: ['action', 'text', 'title'],
     mount: ['action', 'itemId'],
     unmount: ['action', 'itemId'],
+    update_note: ['action', 'itemId', 'text'],
   }[action]
   for (const key of Object.keys(args)) {
     if (!allowed.includes(key)) throw new Error(`argument ${JSON.stringify(key)} is not valid for action ${action}`)
@@ -744,6 +768,14 @@ export function validateToolArgs(args, config) {
   if (action === 'add_note') {
     const text = requireStringArg(args, 'text', 1, UNLIMITED_TEXT)
     return { action, text, title: optionalStringArg(args, 'title', 200) }
+  }
+  if (action === 'update_note') {
+    const itemId = requireStringArg(args, 'itemId', 1, 200)
+    // Text is optional here because a file item is refreshed from disk. A note
+    // item requires a non-empty body; that combination is enforced at execute
+    // time, where the item kind is known. A provided text is never blank.
+    if (args.text === undefined) return { action, itemId }
+    return { action, itemId, text: requireStringArg(args, 'text', 1, UNLIMITED_TEXT) }
   }
   return { action, itemId: requireStringArg(args, 'itemId', 1, 200) }
 }
@@ -785,6 +817,11 @@ function noteSectionText(item) {
   return `## Note: ${item.title}\nitem: ${item.id}\n\n${item.text}`
 }
 
+/** One note whose body the model explicitly refreshed, in full. */
+function changedNoteSectionText(item) {
+  return `## Note: ${item.title} (changed)\nitem: ${item.id}\n\n${item.text}`
+}
+
 /**
  * One file as an injected section. A refreshed file is labelled `(changed)` so
  * the model reads it as replacing the older copy still sitting in the surface.
@@ -815,6 +852,8 @@ function itemBodyText(item, contents) {
  * full. The model cannot fetch what a cap would have dropped — `context_guard`
  * has no read action, and after a compaction this message is the only copy — so
  * a partial delivery would turn a pin into a silently different constraint.
+ * This snapshot is always complete; the notice-only behaviour applies to later
+ * incremental steps, not to a fresh surface.
  */
 export function composeGuardText({ docs, record, config, sawCompaction, contents }) {
   const mountedPlans = docs
@@ -827,10 +866,10 @@ export function composeGuardText({ docs, record, config, sawCompaction, contents
   const sections = []
   const included = []
   const header = `${config.header}\n`
-    + 'This block is background context, not a new request. You see the full set only the first time anything is guarded, or again after a compaction wiped it from the surface; afterwards you only get short updates when the guarded set changes (new content in full, removals as one-line notices, and a mounted file that changed on disk re-sent under a "(changed)" heading, which replaces the older copy above it). Every mounted plan, note, and file is delivered complete: nothing here is truncated and nothing is left out.\n\n'
+    + 'This block is background context, not a new request. You see the full set only the first time anything is guarded, or again after a compaction wiped it from the surface; afterwards you only get short updates when the guarded set changes (new content in full and removals as one-line notices). A mounted file that changed on disk is named in a one-line notice only: call `context_guard` with `update_note` for that item to receive its new body in full, replacing the older copy above it. Every mounted plan, note, and file in this snapshot is delivered complete: nothing here is truncated and nothing is left out.\n\n'
   const footer = config.toolEnabled === false
     ? '\n\nPlans and pinned items are managed by the user in the Guarded context drawer.\n'
-    : '\n\nUse the `context_guard` tool to list, mount, unmount, or add notes/files. Plans are user-controlled.\n'
+    : '\n\nUse the `context_guard` tool to list, mount, unmount, add notes/files, or refresh an item with `update_note`. Plans are user-controlled.\n'
   const push = (id, section) => {
     sections.push(section)
     included.push(id)
@@ -854,12 +893,16 @@ function removalNoun(entry) {
 
 /**
  * Compose the incremental message for changes since the last delivery: one
- * sentence per removal, one per refreshed file, then the content of what was
- * added or refreshed in the same section format the snapshot uses. Append-only
- * by design, so the request prefix stays cached.
+ * sentence per removal, one per changed file, then the content of what was
+ * added (and of notes explicitly refreshed) in the same section format the
+ * snapshot uses. In `notice` mode a changed file contributes only its one-line
+ * notice — the model must call `context_guard` with `update_note` to receive
+ * the new body; in `full` mode the old automatic full re-injection is kept.
+ * Append-only by design, so the request prefix stays cached.
  * @returns `{ text, added, changed, removed }`, or undefined when nothing is worth sending.
  */
 export function composeUpdate({ pending, record, docs, config, sawCompaction, contents }) {
+  const mode = config.refreshMode ?? 'notice'
   const planIndex = new Map(docs.map((doc, index) => [doc.callId, { doc, index }]))
   const isGuarded = (entry) => {
     if (entry.kind === 'plan') {
@@ -880,15 +923,19 @@ export function composeUpdate({ pending, record, docs, config, sawCompaction, co
     if (entry.kind === 'plan') addedPlanIds.add(entry.id)
     else addedItemIds.add(entry.id)
   }
-  // Refreshed files: still-mounted file items whose bytes moved since the model
-  // last saw them. A removal or addition already in the journal covers them.
+  // Refreshed items: still-mounted file items whose bytes moved since the model
+  // last saw them, and notes whose text was explicitly replaced. A removal or
+  // addition already in the journal covers them. Note changes must stay here:
+  // dropping them would silently swallow an `update_note` on a note.
   const changedIds = new Set()
+  const explicitBodyIds = new Set()
   for (const entry of Object.values(pending?.changed ?? {})) {
-    if (entry.kind !== 'file') continue
+    if (entry.kind !== 'file' && entry.kind !== 'note') continue
     if (addedItemIds.has(entry.id)) continue
     const item = ownItem(record, entry.id)
-    if (item === undefined || item.mounted !== true || item.kind !== 'file') continue
+    if (item === undefined || item.mounted !== true || item.kind !== entry.kind) continue
     changedIds.add(entry.id)
+    if (entry.explicitBody === true) explicitBodyIds.add(entry.id)
   }
   const byAge = (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)
   const addedItems = Object.values(record.items)
@@ -898,11 +945,27 @@ export function composeUpdate({ pending, record, docs, config, sawCompaction, co
     .filter(item => changedIds.has(item.id))
     .sort(byAge)
   const addedPlans = docs.filter(doc => addedPlanIds.has(doc.callId)).reverse()
-  const changedLines = changedItems.map(item => `File ${item.displayPath} (${item.id}) changed on disk; the section below is its current content.`)
-  if (removedLines.length === 0 && changedLines.length === 0 && addedPlans.length === 0 && addedItems.length === 0) return undefined
+  const changedLines = []
+  const changedSections = []
+  for (const item of changedItems) {
+    if (item.kind === 'note') {
+      // A note is always delivered whole; there is no disk probe to replace it.
+      changedSections.push(item)
+    } else if (mode === 'notice' && !explicitBodyIds.has(item.id)) {
+      changedLines.push(`File ${item.displayPath} (${item.id}) changed on disk; call context_guard with update_note for this item to receive its current content.`)
+    } else {
+      changedLines.push(`File ${item.displayPath} (${item.id}) changed on disk; the section below is its current content.`)
+      changedSections.push(item)
+    }
+  }
+  if (removedLines.length === 0 && changedLines.length === 0 && changedSections.length === 0 && addedPlans.length === 0 && addedItems.length === 0) return undefined
 
   const noticeLines = [...removedLines, ...changedLines]
-  const prefix = `${config.header} — update\nBackground context, not a new request. Content below is complete; nothing here is truncated or left out.\n\n${noticeLines.length === 0 ? '' : `${noticeLines.join(' ')}\n\n`}`
+  const namedWithoutBody = changedLines.some(line => line.includes('call context_guard with update_note for this item'))
+  const completeness = namedWithoutBody
+    ? 'Content below is whatever was newly added or explicitly refreshed; a file named above is not included — call context_guard with update_note for that item to receive its new body.'
+    : 'Content below is complete; nothing here is truncated or left out.'
+  const prefix = `${config.header} — update\nBackground context, not a new request. ${completeness}\n\n${noticeLines.length === 0 ? '' : `${noticeLines.join(' ')}\n\n`}`
   const sections = []
   const included = []
   const changedIncluded = []
@@ -913,11 +976,13 @@ export function composeUpdate({ pending, record, docs, config, sawCompaction, co
   }
   for (const doc of addedPlans) push(doc.callId, planSectionText(doc), false)
   for (const item of addedItems) push(item.id, itemSectionText(item, contents), false)
-  for (const item of changedItems) push(item.id, fileSectionText(item, contents, true), true)
+  for (const item of changedSections) {
+    push(item.id, item.kind === 'note' ? changedNoteSectionText(item) : fileSectionText(item, contents, true), true)
+  }
   return {
     text: prefix + sections.join('\n\n'),
     added: included.filter(id => !changedIncluded.includes(id)),
-    changed: changedIncluded,
+    changed: [...new Set([...changedIncluded, ...changedIds])],
     removed: removedLines,
   }
 }
@@ -961,8 +1026,8 @@ function createOperations(ctx, domain, planProjection, sessions, config) {
     return { record: next, changed: true }
   })
   /** Journal one guarded-set change on the record being written. */
-  const journal = (next, action, key, kind, id, label) => {
-    next.pending = applyPending(next.pending ?? emptyPending(), { action, key, kind, id, label })
+  const journal = (next, action, key, kind, id, label, explicitBody) => {
+    next.pending = applyPending(next.pending ?? emptyPending(), { action, key, kind, id, label, explicitBody })
     return next
   }
   /** Display label a removal notice can still use after the entry is gone. */
@@ -1170,7 +1235,7 @@ function createOperations(ctx, domain, planProjection, sessions, config) {
    */
   const observeFileChanges = async (items, signal) => {
     const result = { changed: [], contents: {}, sights: {}, versions: {} }
-    if (config.refreshChangedFiles !== true) return result
+    if (config.refreshMode === 'off') return result
     const fs = ctx.get('fs')
     if (fs === undefined) return result
     const files = items.filter(item => item.kind === 'file' && item.mounted === true)
@@ -1338,6 +1403,53 @@ function createOperations(ctx, domain, planProjection, sessions, config) {
     }).then(({ record }) => ({ status: 'added', item: record.items[id] }))
   }
 
+  /**
+   * Explicitly refresh one item: replace a note's body, or re-read a file from
+   * disk and stamp a fresh sighting. This bypasses the per-step digest check —
+   * an explicit request journals a `changed` entry marked `explicitBody`, so
+   * its new body reaches the model on the next step even in `notice` mode.
+   */
+  const updateItem = async (sessionId, itemId, text, actor, approved) => {
+    requireLive(sessionId)
+    return mutate(sessionId, async (current) => {
+      const item = ownItem(current, itemId)
+      if (item === undefined) throw new Error(`No guarded item with id ${JSON.stringify(itemId)}.`)
+      const auth = actor === 'model'
+        ? authorizeModelAction(current, 'update', item, config)
+        : { decision: 'allow' }
+      if (auth.decision === 'deny') throw new Error(auth.reason)
+      if (auth.decision === 'ask' && approved !== true) throw new Error(auth.reason)
+      const next = cloneRecord(current)
+      if (item.kind === 'note') {
+        if (!isNonEmptyString(text) || text.trim() === '') throw new Error('The note body must not be blank.')
+        next.items[itemId] = { ...item, text, size: text.length }
+        return journal(next, 'changed', itemId, 'note', itemId, itemLabel(item), true)
+      }
+      if (isNonEmptyString(text)) {
+        throw new Error('A file item is refreshed from disk; update_note does not accept text for files.')
+      }
+      const read = await readStoredFile(item, undefined)
+      if (read.error !== undefined) throw new Error(`[plan-guard: file unreadable: ${read.error}]`)
+      const fs = ctx.get('fs')
+      let seenVersion = MISSING_SIGHT
+      let size = item.size
+      if (fs !== undefined) {
+        try {
+          const target = await fs.resolve(item.path)
+          const info = await fs.stat(target)
+          if (info !== undefined && info.type === 'file') {
+            seenVersion = isNonEmptyString(info.version) ? String(info.version) : MISSING_SIGHT
+            if (typeof info.size === 'number') size = info.size
+          }
+        } catch (error) {
+          seenVersion = MISSING_SIGHT
+        }
+      }
+      next.items[itemId] = { ...item, size, seenVersion, seenDigest: digestBody(read.text ?? '') }
+      return journal(next, 'changed', itemId, 'file', itemId, itemLabel(item), true)
+    }).then(({ record }) => ({ status: 'updated', item: record.items[itemId] }))
+  }
+
   const setMounted = async (sessionId, itemId, mounted, actor, approved) => {
     requireLive(sessionId)
     return mutate(sessionId, (current) => {
@@ -1453,6 +1565,7 @@ function createOperations(ctx, domain, planProjection, sessions, config) {
     readFileContents,
     addFile,
     addNote,
+    updateItem,
     setMounted,
     setLock,
     removeItem,
@@ -1465,8 +1578,8 @@ function createOperations(ctx, domain, planProjection, sessions, config) {
 // #region tool text and permission question
 
 function permissionQuestion(action, target, config) {
-  const verbEn = action === 'unmount' ? 'unmount' : action === 'add' ? 'add and mount' : 'mount'
-  const verbZh = action === 'unmount' ? '卸载' : action === 'add' ? '添加并挂载' : '挂载'
+  const verbEn = action === 'unmount' ? 'unmount' : action === 'add' ? 'add and mount' : action === 'update' ? 'update' : 'mount'
+  const verbZh = action === 'unmount' ? '卸载' : action === 'add' ? '添加并挂载' : action === 'update' ? '更新' : '挂载'
   const kindEn = target.kind === 'file' ? 'file' : 'note'
   const kindZh = target.kind === 'file' ? '文件' : '备注'
   const name = target.kind === 'file' ? target.displayPath : target.title
@@ -1548,7 +1661,11 @@ async function askPermission(ctx, exec, config, action, target) {
 function renderItemLine(item) {
   const flags = [item.mounted ? 'mounted' : 'unmounted']
   if (item.locked) flags.push('locked')
-  if (item.changedPending === true) flags.push('changed on disk; its current content is sent on the next step')
+  if (item.changedPending === true) {
+    flags.push(item.kind === 'file'
+      ? 'changed on disk; call update_note to receive its current content'
+      : 'changed; call update_note to receive the new text')
+  }
   flags.push(`added by ${item.createdBy}`)
   const path = item.kind === 'file' && item.path !== null ? ` | ${item.path}` : ''
   return `- ${item.id} | ${item.kind} | ${item.title}${path} | ${flags.join(', ')}`
@@ -1591,7 +1708,7 @@ function toolPreviewText(item, prepared) {
 function createTool(ctx, operations, config) {
   return {
     name: TOOL_NAME,
-    description: 'Manage this Session\'s guarded context: the plans, notes, and files the user pins so they stay in your context across steps and compactions. Plans are user-controlled; this tool cannot mount or unmount them. Only a plan the user explicitly approved can auto-mount, and only after the first compaction; a rejected or unconfirmed plan stays listed but never auto-mounts. `list` shows plans and pinned items. `add_file` and `add_note` add an item and mount it; `mount` and `unmount` change an existing item. Adding or mounting may require the user\'s permission; a denied request changes nothing. Mounted content reaches you from the next step, always in full — nothing is truncated or left out, and this tool has no action that would fetch a missing part, so what you see is the whole item. The full set is re-sent only when the surface holds no guarded message (first guarding, or after a compaction); otherwise only changes arrive: new content in full, a mounted file whose bytes changed on disk re-sent in full under a "(changed)" heading, and an unmount as one short notice instead of removing earlier text; `add_file` also returns a preview of the file for convenience. Items cannot be deleted with this tool; only the user can delete them. When you hold facts, decisions, or work-in-progress that must survive for the rest of this session, persist them with `add_note`/`add_file` so they stay in your context.',
+    description: 'Manage this Session\'s guarded context: the plans, notes, and files the user pins so they stay in your context across steps and compactions. Plans are user-controlled; this tool cannot mount or unmount them. Only a plan the user explicitly approved can auto-mount, and only after the first compaction; a rejected or unconfirmed plan stays listed but never auto-mounts. `list` shows plans and pinned items. `add_file` and `add_note` add an item and mount it; `mount` and `unmount` change an existing item; `update_note` replaces a note\'s text (pass `text`) or refreshes a file from disk (omit `text`). Adding, mounting, or updating may require the user\'s permission; a denied request changes nothing. Content you ask for reaches you from the next step, always in full — nothing is truncated or left out, and this tool has no action that would fetch a missing part, so what you see is the whole item. The full set is re-sent only when the surface holds no guarded message (first guarding, or after a compaction); otherwise only changes arrive: new content in full, an unmount as one short notice instead of removing earlier text, and — by default — a mounted file that changed on disk is only named in a one-line notice: call `update_note` for that item to receive its new body in full under a "(changed)" heading, replacing the older copy above it. `add_file` also returns a preview of the file for convenience. Items cannot be deleted with this tool; only the user can delete them. When you hold facts, decisions, or work-in-progress that must survive for the rest of this session, persist them with `add_note`/`add_file` so they stay in your context.',
     parameters: {
       type: 'object',
       properties: {
@@ -1610,11 +1727,11 @@ function createTool(ctx, operations, config) {
         },
         text: {
           type: 'string',
-          description: 'For `add_note`: the note body.',
+          description: 'For `add_note`: the note body. For `update_note`: the replacement note body; omit it when refreshing a file from disk.',
         },
         itemId: {
           type: 'string',
-          description: 'For `mount` or `unmount`: an item id from `list` (`file:…` or `note:…`). Plan call ids are not items.',
+          description: 'For `mount`, `unmount`, or `update_note`: an item id from `list` (`file:…` or `note:…`). Plan call ids are not items.',
         },
       },
       required: ['action'],
@@ -1703,6 +1820,32 @@ function createTool(ctx, operations, config) {
         return {
           action: 'add_note',
           text: `Added and mounted note "${outcome.item.title}" as ${outcome.item.id}. It is available to you from the next step.`,
+        }
+      }
+
+      if (call.action === 'update_note') {
+        const record = operations.read(sessionId)
+        const item = ownItem(record, call.itemId)
+        if (item === undefined) {
+          throw new Error(`No guarded item with id ${JSON.stringify(call.itemId)}. Use list to read the current ids; plan call ids are user-controlled and are not items.`)
+        }
+        if (item.kind === 'note' && call.text === undefined) {
+          throw new Error('update_note on a note requires a non-empty text with the replacement body.')
+        }
+        if (item.kind === 'file' && call.text !== undefined) {
+          throw new Error('update_note on a file does not take text; the file is refreshed from disk.')
+        }
+        const auth = authorizeModelAction(record, 'update', item, config)
+        if (auth.decision === 'deny') throw new Error(auth.reason)
+        let approved = false
+        if (auth.decision === 'ask') {
+          approved = await askPermission(ctx, exec, config, 'update', item)
+          if (!approved) throw new Error('The user denied the update request; nothing was changed.')
+        }
+        await operations.updateItem(sessionId, item.id, call.text, 'model', approved)
+        return {
+          action: 'update_note',
+          text: `${item.kind === 'file' ? 'File' : 'Note'} ${item.title} (${item.id}) will be refreshed; its current content is available to you from the next step.`,
         }
       }
 
@@ -1805,9 +1948,11 @@ function injectMessage(decision, messages, message) {
  * - the guarded set is not on the surface (after a compaction, or the first time
  *   anything gets guarded) → the full snapshot;
  * - the journal holds changes → one incremental message: a sentence per removal
- *   or refreshed file, and the content of what was added or refreshed.
+ *   or changed file, and the content of what was added or explicitly refreshed.
  * Mounted files are probed with one `stat` each per step, so an on-disk edit
- * joins the second trigger without waiting for a compaction.
+ * joins the second trigger without waiting for a compaction. In `notice` mode
+ * a changed file contributes only a one-line notice — its new body is read
+ * here only when an explicit `update_note` asked for it.
  * Failures self-heal on the next step; the step itself never fails because of
  * this plugin.
  * @param planProjection - awaited handle for the `plan-guard-docs` unit.
@@ -1879,8 +2024,15 @@ function createInjector(ctx, planProjection, config, operations) {
       }
 
       signal?.throwIfAborted?.()
-      const wanted = new Set([...Object.keys(pending.added), ...Object.keys(pending.changed)])
-      const targets = items.filter(item => item.mounted === true && item.kind === 'file' && wanted.has(item.id))
+      // Additions always carry a body. A changed file carries one in `full`
+      // (and in `off`, where probing is off but an explicit update still
+      // delivers). In `notice` mode only an explicit update asks for the body;
+      // a disk-detected change needs just the one-line notice.
+      const needBody = new Set(Object.keys(pending.added))
+      for (const [id, entry] of Object.entries(pending.changed)) {
+        if (config.refreshMode !== 'notice' || entry.explicitBody === true) needBody.add(id)
+      }
+      const targets = items.filter(item => item.mounted === true && item.kind === 'file' && needBody.has(item.id))
       const contents = await operations.readFileContents(targets, signal, sighting.contents)
       signal?.throwIfAborted?.()
       const update = composeUpdate({ pending, record, docs, config, sawCompaction, contents })
@@ -1972,6 +2124,21 @@ class PlanGuardHostService {
   }
 
   /**
+   * Replace a note's text, or re-read a file from disk, then journal the change.
+   * @param sessionId - target Session.
+   * @param itemId - stored item id.
+   * @param text - replacement note body; omit or pass an empty string for a file.
+   * @returns the refreshed drawer state.
+   */
+  async updateItem(sessionId, itemId, text) {
+    if (!isNonEmptyString(sessionId) || !isNonEmptyString(itemId)) {
+      throw new Error('plan-guard.updateItem requires a sessionId and an itemId')
+    }
+    await this.access.operations.updateItem(sessionId, itemId, text, 'human', false)
+    return this.access.operations.state(sessionId)
+  }
+
+  /**
    * Resolve, validate, add, and mount a file.
    * @param sessionId - target Session.
    * @param path - workspace-relative or absolute text-file path.
@@ -2056,6 +2223,7 @@ Object.defineProperty(PlanGuardHostService.prototype, REMOTE_MARKER_KEY, {
       'setPolicy',
       'setPlan',
       'addNote',
+      'updateItem',
       'addFile',
       'setMounted',
       'setLock',

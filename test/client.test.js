@@ -156,6 +156,11 @@ test('client module imports only seeded modules and mounts valid descriptors', a
   assert.match(head.children[0].textContent, /\.pg-root\s*\{[^}]*scrollbar-gutter:\s*stable[^}]*\}/)
   assert.ok(!('policy.hint' in captured.locale.dictionaries), 'the drawer carries no instructional copy')
   assert.ok(!('compaction.hint' in captured.locale.dictionaries))
+  assert.deepEqual(
+    Object.keys(captured.locale.dictionaries.en).sort(),
+    Object.keys(captured.locale.dictionaries.zh).sort(),
+    'English and Chinese expose the same drawer keys',
+  )
 
   // The guide capsule draws its own glyph instead of the placeholder cube.
   assert.equal(typeof captured.tabs[0].guide[0].icon, 'function')
@@ -203,7 +208,16 @@ test('client module imports only seeded modules and mounts valid descriptors', a
     }
   }
 
-  assert.equal(contribution.descriptors.length, 9)
+  assert.equal(contribution.descriptors.length, 10)
+
+  const updateItem = contribution.descriptors.find(descriptor => descriptor.method === 'updateItem')
+  assert.ok(updateItem, 'the drawer can hand a refresh/edit back to the Host')
+  // Spread into this realm: the descriptor was built inside the vm context.
+  assert.deepEqual([...updateItem.parameters].map(parameter => parameter.name), ['sessionId', 'itemId', 'text'])
+  assert.deepEqual([...updateItem.parameters].map(parameter => parameter.wire), ['sessionId', 'itemId', 'text'])
+  assert.equal(updateItem.parameters[2].codec.jsonSchema.minLength, undefined,
+    'file refreshes pass an empty text, so the third parameter accepts empty strings')
+  assert.equal(updateItem.parameters[2].codec.create().parse(''), '')
 
   await disposeUi()
   assert.equal(captured.uiDisposed, true, 'the returned disposer drops the UI half')
@@ -344,10 +358,10 @@ test('the drawer attaches the preview to the expanded row element', async () => 
   const state = { live: true, policy: 'ask', plans: [plan], items: [item], limits: {} }
   const content = { id: item.id, status: 'ready', value: { kind: 'note', title: 'N', text: 'body', truncated: false } }
   // The Drawer's useState order: state, busy, error, expanded, content, addKind,
-  // noteTitle, noteText, filePath, deleteConfirm.
+  // noteTitle, noteText, filePath, deleteConfirm, updateText, updateConfirm.
   const initial = [
     state, undefined, undefined, item.id, content,
-    undefined, '', '', '', undefined,
+    undefined, '', '', '', undefined, '', undefined,
   ]
   let hook = 0
   const React = {
@@ -391,7 +405,7 @@ test('the drawer shows the item count without a maximum when the limit is unlimi
   const render = async (limits, count = 1) => {
     const items = Array.from({ length: count }, (_, index) => ({ ...item, id: `note:${index + 1}` }))
     const state = { live: true, policy: 'ask', plans: [], items, limits }
-    const initial = [state, undefined, undefined, undefined, undefined, undefined, '', '', '', undefined]
+    const initial = [state, undefined, undefined, undefined, undefined, undefined, '', '', '', undefined, '', undefined]
     let hook = 0
     const React = {
       createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
@@ -465,7 +479,8 @@ test('rows label an unconfirmed verdict and a file awaiting its refresh', async 
     'items.mounted': 'Mounted',
     'items.bytes': '{size} bytes',
     'items.addedByHuman': 'human',
-    'items.changed': 'Changed on disk',
+    'items.changedFile': 'File changed on disk',
+    'items.changedNote': 'Note edited',
   })[key] ?? key
   const { PlanRow, ItemRow } = seeded.module.__testables
   const planRow = (accepted) => flatElements(PlanRow({
@@ -480,17 +495,20 @@ test('rows label an unconfirmed verdict and a file awaiting its refresh', async 
   assert.deepEqual(planRow(false), ['Not auto-mounted · Rejected · 10 chars · turn 2'])
   assert.deepEqual(planRow(true), ['Not auto-mounted · 10 chars · turn 2'])
 
-  const itemRow = (changedPending) => flatElements(ItemRow({
+  const itemRow = (kind, changedPending) => flatElements(ItemRow({
     item: {
-      kind: 'file', id: 'file:1', title: 'a.ts', path: 'src/a.ts', size: 19,
+      kind, id: `${kind}:1`, title: 'a.ts', path: kind === 'file' ? 'src/a.ts' : null, size: 19,
       mounted: true, locked: false, createdBy: 'human', changedPending,
     },
     t, busy: false, expanded: false, preview: undefined, titleRef: () => {}, deleteConfirm: false,
     onToggle: () => {}, onLock: () => {}, onDelete: () => {}, onConfirmDelete: () => {},
     onCancelDelete: () => {}, onExpand: () => {}, onOpenViewer: () => {},
   })).find(node => node.props?.className === 'pg-meta')?.children
-  assert.match(String(itemRow(true)), /Changed on disk/)
-  assert.ok(!String(itemRow(false)).includes('Changed on disk'))
+  assert.match(String(itemRow('file', true)), /File changed on disk/)
+  assert.ok(!String(itemRow('file', false)).includes('File changed on disk'))
+  assert.match(String(itemRow('note', true)), /Note edited/)
+  assert.ok(!String(itemRow('note', true)).includes('File changed on disk'))
+  assert.ok(!String(itemRow('note', false)).includes('Note edited'))
 })
 
 test('the note form has no length gate and previews carry no truncation badge', async () => {
@@ -501,7 +519,7 @@ test('the note form has no length gate and previews carry no truncation badge', 
   const state = { live: true, policy: 'ask', plans: [], items: [item], limits: { maxItems: 0, previewChars: 4000 } }
   // A stale `truncated: true` from an older Host must not produce a badge now.
   const content = { id: item.id, status: 'ready', value: { kind: 'file', title: 'big.txt', text: 'whole body', truncated: true } }
-  const initial = [state, undefined, undefined, item.id, content, 'note', '', 'a very long note body', '', undefined]
+  const initial = [state, undefined, undefined, item.id, content, 'note', '', 'a very long note body', '', undefined, '', undefined]
   let hook = 0
   const React = {
     createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
@@ -525,4 +543,132 @@ test('the note form has no length gate and previews carry no truncation badge', 
   assert.ok(textarea, 'the note form renders')
   assert.equal(textarea.props.maxLength, undefined, 'nothing gates the note length any more')
   assert.equal(nodes.filter(node => node.props?.className === 'pg-previewMeta').length, 0, 'no truncation badge exists in the drawer')
+})
+
+test('the drawer API forwards updateItem with the session id', async () => {
+  const calls = []
+  const captured = { slots: [], resources: [], tabs: [], injectGroups: [], effects: [] }
+  const ctx = fakeContext(captured)
+  ctx.remote['plan-guard'] = new Proxy({}, {
+    get: (_target, method) => (...args) => {
+      calls.push([method, ...args])
+      return Promise.resolve({ ok: true, value: { live: true } })
+    },
+  })
+  const { module } = await loadClientModule()
+  await module.apply(ctx)
+  const { api } = captured.slots[0].inject('s1')
+  await api.updateItem('note:1', 'new body')
+  await api.updateItem('file:1', '')
+  assert.deepEqual(calls, [
+    ['updateItem', 's1', 'note:1', 'new body'],
+    ['updateItem', 's1', 'file:1', ''],
+  ], 'an empty text is passed through for a file refresh')
+})
+
+test('file rows refresh in one click and note edits take two confirm steps', async () => {
+  const plain = await loadClientModule()
+  const { ItemRow } = plain.module.__testables
+  const t = key => key
+  const base = { size: 10, mounted: true, locked: false, createdBy: 'human' }
+  const file = { ...base, kind: 'file', id: 'file:1', title: 'a.md', path: 'a.md' }
+  const note = { ...base, kind: 'note', id: 'note:1', title: 'N', path: null }
+
+  const rowProps = {
+    t, busy: false, expanded: false, preview: undefined, titleRef: () => {},
+    deleteConfirm: false, updateConfirm: false, updateText: '',
+    onToggle() {}, onLock() {}, onUpdate() {}, onAskUpdate() {}, onConfirmUpdate() {},
+    onCancelUpdate() {}, onUpdateText() {}, onDelete() {}, onConfirmDelete() {},
+    onCancelDelete() {}, onExpand() {}, onOpenViewer() {},
+  }
+  const buttonLabels = (item) => flatElements(ItemRow({ ...rowProps, item }))
+    .filter(node => node.type === 'button').map(node => node.children[0])
+  assert.ok(buttonLabels(file).includes('items.refresh'), 'files offer a one-click refresh')
+  assert.ok(!buttonLabels(file).includes('items.edit'))
+  assert.ok(buttonLabels(note).includes('items.edit'), 'notes offer an inline edit')
+  assert.ok(!buttonLabels(note).includes('items.refresh'))
+
+  let asked = 0
+  let confirmed = 0
+  let cancelled = 0
+  let typed
+  const editProps = {
+    ...rowProps, updateConfirm: true, updatePhase: 'edit', updateText: 'old body',
+    onAskUpdate: () => { asked += 1 },
+    onConfirmUpdate: () => { confirmed += 1 },
+    onCancelUpdate: () => { cancelled += 1 },
+    onUpdateText: value => { typed = value },
+  }
+  const editNodes = flatElements(ItemRow({ ...editProps, item: note }))
+  const textarea = editNodes.find(node => node.type === 'textarea')
+  assert.ok(textarea, 'the note editor is inline')
+  assert.equal(textarea.props.className, 'pg-textarea')
+  assert.equal(textarea.props.value, 'old body')
+  assert.equal(textarea.props.maxLength, undefined, 'the editor has no length gate')
+  textarea.props.onChange({ target: { value: 'new body' } })
+  assert.equal(typed, 'new body')
+  const save = editNodes.find(node => node.type === 'button' && node.children[0] === 'items.update')
+  assert.ok(save)
+  save.props.onClick()
+  assert.equal(asked, 1, 'Save asks for the overwrite confirmation')
+  assert.ok(editNodes.some(node => node.type === 'button' && node.children[0] === 'items.updateCancel'))
+  assert.ok(!editNodes.some(node => node.type === 'button' && node.children[0] === 'items.updateConfirm'))
+
+  const confirmNodes = flatElements(ItemRow({ ...editProps, item: note, updatePhase: 'overwrite' }))
+  const overwrite = confirmNodes.find(node => node.type === 'button' && node.children[0] === 'items.updateConfirm')
+  assert.ok(overwrite, 'the overwrite step uses the two-step confirmation')
+  assert.ok(!confirmNodes.some(node => node.type === 'button' && node.children[0] === 'items.update'))
+  overwrite.props.onClick()
+  assert.equal(confirmed, 1)
+  confirmNodes.find(node => node.type === 'button' && node.children[0] === 'items.updateCancel').props.onClick()
+  assert.equal(cancelled, 1)
+
+  // The Drawer wires the same controls to the updateItem Remote: a file sends
+  // an empty text at once, while a note prefills from content() and sends the
+  // draft only after Save → Confirm overwrite.
+  const state = { live: true, policy: 'ask', plans: [], items: [file, note], limits: {} }
+  const calls = []
+  const api = {
+    updateItem: (...args) => {
+      calls.push(['updateItem', ...args])
+      return Promise.resolve({ ok: true, value: state })
+    },
+    readContent: (id) => {
+      calls.push(['readContent', id])
+      return Promise.resolve({ kind: 'note', title: 'N', text: 'old body' })
+    },
+  }
+  const initial = [state, undefined, undefined, undefined, undefined, undefined, '', '', '', undefined, '', undefined]
+  let hook = 0
+  const React = {
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+    useState: () => [initial[hook++], () => {}],
+    useEffect: () => {},
+    useRef: value => ({ current: value }),
+    useMemo: factory => factory(),
+    useCallback: callback => callback,
+    Fragment: 'Fragment',
+  }
+  const seeded = await loadClientModule({}, React)
+  const render = () => seeded.module.__testables.Drawer({
+    sessionId: 's1',
+    useResource: () => ({ status: 'live', value: state }),
+    t,
+    api,
+    useTabInfo: undefined,
+  })
+  const rowsOf = tree => flatElements(tree).filter(node => node.type?.name === 'ItemRow')
+  const rows = rowsOf(render())
+  assert.equal(rows.length, 2)
+  rows[0].props.onUpdate()
+  assert.deepEqual(calls, [['updateItem', file.id, '']])
+  rows[1].props.onUpdate()
+  assert.deepEqual(calls[1], ['readContent', note.id], 'the editor prefills from the stored body')
+
+  hook = 0
+  initial[10] = 'new body'
+  initial[11] = { id: note.id, phase: 'overwrite' }
+  const nextRows = rowsOf(render())
+  nextRows[1].props.onConfirmUpdate()
+  assert.deepEqual(calls[2], ['updateItem', note.id, 'new body'])
 })

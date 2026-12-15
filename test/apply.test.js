@@ -281,6 +281,77 @@ test('tool mount/unmount respects lock and never touches plan ids', async () => 
   assert.match(added.text, new RegExp(note.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
 })
 
+test('tool update_note replaces note text and refreshes a file from disk', async () => {
+  const fake = await setup()
+  fake.setProjection({ docs: [], sawCompaction: true })
+  await fake.tool().execute({ action: 'add_note', text: 'old note body' }, execFor(fake, 'call-note'))
+  const first = await preStep(fake)
+  surfaceVisible(fake, first.messages[1])
+
+  const note = Object.values(fake.records.get(SESSION_ID).items).find(item => item.kind === 'note')
+  const updated = await fake.tool().execute(
+    { action: 'update_note', itemId: note.id, text: 'new note body' },
+    execFor(fake, 'call-update-note'),
+  )
+  assert.match(updated.text, /available to you from the next step/)
+  const after = fake.records.get(SESSION_ID).items[note.id]
+  assert.equal(after.text, 'new note body')
+  assert.equal(after.size, 'new note body'.length)
+  assert.ok(Object.hasOwn(fake.records.get(SESSION_ID).pending.changed, note.id))
+
+  const delta = await preStep(fake, { turn: 2 })
+  assert.match(delta.messages[1].content[0].text, /## Note: .* \(changed\)/)
+  assert.match(delta.messages[1].content[0].text, /new note body/)
+  assert.deepEqual(fake.records.get(SESSION_ID).pending.changed, {}, 'delivery clears the note journal')
+
+  await fake.tool().execute({ action: 'add_file', path: 'src/a.ts' }, execFor(fake, 'call-file'))
+  await preStep(fake, { turn: 3 })
+  const file = Object.values(fake.records.get(SESSION_ID).items).find(item => item.kind === 'file')
+  fake.ctx.fs.writeFile('/repo/src/a.ts', { version: 'v8', size: 25, text: 'export const a = 42 // edited' })
+  const refreshed = await fake.tool().execute({ action: 'update_note', itemId: file.id }, execFor(fake, 'call-update-file'))
+  assert.match(refreshed.text, /available to you from the next step/)
+  assert.equal(onlyFile(fake).seenVersion, 'v8')
+  assert.equal(onlyFile(fake).size, 25)
+  const fileDelta = await preStep(fake, { turn: 4 })
+  assert.match(fileDelta.messages[1].content[0].text, /## File: src\/a\.ts \(changed\)/)
+  assert.match(fileDelta.messages[1].content[0].text, /export const a = 42 \/\/ edited/)
+  assert.doesNotMatch(fileDelta.messages[1].content[0].text, /changed on disk; call context_guard with update_note for this item/)
+})
+
+test('tool update_note asks under ask policy, denies locked items, and rejects wrong text combinations', async () => {
+  const fake = await setup({ defaultPolicy: 'ask' })
+  await fake.tool().execute({ action: 'add_note', text: 'v1' }, execFor(fake, 'call-note'))
+  const note = Object.values(fake.records.get(SESSION_ID).items).find(item => item.kind === 'note')
+  await fake.tool().execute({ action: 'update_note', itemId: note.id, text: 'v2' }, execFor(fake, 'call-upd'))
+  assert.equal(fake.ctx.userQuestions.calls.length, 2, 'both the add and the update asked')
+  const question = fake.ctx.userQuestions.calls[1].request.questions[0]
+  assert.match(question.detail, /Action \/ 动作: update \/ 更新/)
+
+  await assert.rejects(
+    fake.tool().execute({ action: 'update_note', itemId: note.id }, execFor(fake, 'call-no-text')),
+    /requires a non-empty text/,
+  )
+  await fake.provided.get(SERVICE_KEY).setLock(SESSION_ID, note.id, true)
+  await assert.rejects(
+    fake.tool().execute({ action: 'update_note', itemId: note.id, text: 'v3' }, execFor(fake, 'call-locked')),
+    /locked by the user/,
+  )
+  await fake.provided.get(SERVICE_KEY).setLock(SESSION_ID, note.id, false)
+  await fake.provided.get(SERVICE_KEY).setPolicy(SESSION_ID, 'deny-all')
+  await assert.rejects(
+    fake.tool().execute({ action: 'update_note', itemId: note.id, text: 'v4' }, execFor(fake, 'call-denied')),
+    /denies all model changes/,
+  )
+
+  const allowed = await setup()
+  await allowed.tool().execute({ action: 'add_file', path: 'src/a.ts' }, execFor(allowed, 'call-file'))
+  const file = Object.values(allowed.records.get(SESSION_ID).items).find(item => item.kind === 'file')
+  await assert.rejects(
+    allowed.tool().execute({ action: 'update_note', itemId: file.id, text: 'not allowed' }, execFor(allowed, 'call-file-text')),
+    /does not take text/,
+  )
+})
+
 test('ask policy consults userQuestions and applies on allow', async () => {
   const fake = await setup({ defaultPolicy: 'ask' })
   const added = await fake.tool().execute({ action: 'add_note', text: 'ask me' }, execFor(fake, 'call-ask'))
@@ -345,6 +416,33 @@ test('service mutation methods return refreshed state and content reads files', 
   assert.equal((await service.list(SESSION_ID)).policy, 'deny-all')
   await service.removeItem(SESSION_ID, note.id)
   assert.ok(!(await service.list(SESSION_ID)).items.some(item => item.id === note.id))
+})
+
+test('Remote updateItem replaces a note, refreshes a file, and reports pending state', async () => {
+  const fake = await setup()
+  const service = fake.provided.get(SERVICE_KEY)
+  await service.addNote(SESSION_ID, 'N', 'v1')
+  const first = await preStep(fake)
+  surfaceVisible(fake, first.messages[1])
+  const note = (await service.list(SESSION_ID)).items.find(item => item.kind === 'note')
+  const state = await service.updateItem(SESSION_ID, note.id, 'v2')
+  assert.equal(state.items.find(item => item.id === note.id).changedPending, true)
+  assert.equal((await service.content(SESSION_ID, note.id)).text, 'v2')
+
+  await service.addFile(SESSION_ID, 'src/a.ts')
+  const file = (await service.list(SESSION_ID)).items.find(item => item.kind === 'file')
+  fake.ctx.fs.writeFile('/repo/src/a.ts', { version: 'v8', size: 25, text: 'new bytes on disk' })
+  await service.updateItem(SESSION_ID, file.id, '')
+  assert.equal((await service.content(SESSION_ID, file.id)).text, 'new bytes on disk')
+  assert.equal(onlyFile(fake).seenVersion, 'v8')
+  await assert.rejects(
+    service.updateItem(SESSION_ID, 'missing', 'x'),
+    /No guarded item/,
+  )
+  await assert.rejects(
+    service.updateItem(SESSION_ID, note.id, '   '),
+    /must not be blank/,
+  )
 })
 
 test('service setPlan writes explicit choices and clears to auto', async () => {
@@ -619,7 +717,7 @@ test('the file permission card reports the real size and marks a capped preview'
 /** The one file item in the stored record. */
 const onlyFile = (fake) => Object.values(fake.records.get(SESSION_ID).items).find(item => item.kind === 'file')
 
-test('a mounted file rewritten on disk is re-injected in full on the next step', async () => {
+test('a mounted file rewritten on disk gets a one-line notice, not a full body', async () => {
   const fake = await setup()
   fake.setProjection({ docs: [], sawCompaction: true })
   await fake.provided.get(SERVICE_KEY).addFile(SESSION_ID, 'src/a.ts')
@@ -628,14 +726,16 @@ test('a mounted file rewritten on disk is re-injected in full on the next step',
   assert.match(first.messages[1].content[0].text, /## File: src\/a\.ts/)
   assert.equal(onlyFile(fake).seenVersion, 'v1', 'the snapshot leaves a sighting')
 
+  const readsBefore = fake.ctx.fs.counts.read
   fake.ctx.fs.writeFile('/repo/src/a.ts', { version: 'v9', size: 25, text: 'export const a = 42 // edited' })
   const changed = await preStep(fake, { turn: 2 })
   assert.equal(changed.messages.length, 2)
   const text = changed.messages[1].content[0].text
   assert.match(text, /— update/)
-  assert.match(text, /File src\/a\.ts \(file:[0-9a-f-]+\) changed on disk; the section below is its current content\./)
-  assert.match(text, /## File: src\/a\.ts \(changed\)/)
-  assert.match(text, /export const a = 42 \/\/ edited/)
+  assert.match(text, /File src\/a\.ts \(file:[0-9a-f-]+\) changed on disk; call context_guard with update_note for this item to receive its current content\./)
+  assert.ok(!text.includes('## File: src/a.ts (changed)'), 'no full body arrives unasked')
+  assert.ok(!text.includes('export const a = 42 // edited'), 'the new bytes stay on disk')
+  assert.equal(fake.ctx.fs.counts.read, readsBefore + 1, 'only the digest probe reads the body, not delivery')
 
   const stamped = onlyFile(fake)
   assert.equal(stamped.seenVersion, 'v9')
@@ -650,6 +750,39 @@ test('a mounted file rewritten on disk is re-injected in full on the next step',
 
   const listed = await fake.tool().execute({ action: 'list' }, execFor(fake, 'call-list'))
   assert.ok(!/changed on disk/.test(listed.text), 'a delivered refresh clears the pending flag')
+})
+
+test('full mode keeps re-injecting a changed file body under a (changed) heading', async () => {
+  const fake = await setup({ refreshMode: 'full' })
+  fake.setProjection({ docs: [], sawCompaction: true })
+  await fake.provided.get(SERVICE_KEY).addFile(SESSION_ID, 'src/a.ts')
+  const first = await preStep(fake)
+  surfaceVisible(fake, first.messages[1])
+
+  fake.ctx.fs.writeFile('/repo/src/a.ts', { version: 'v9', size: 25, text: 'export const a = 42 // edited' })
+  const changed = await preStep(fake, { turn: 2 })
+  const text = changed.messages[1].content[0].text
+  assert.match(text, /File src\/a\.ts \(file:[0-9a-f-]+\) changed on disk; the section below is its current content\./)
+  assert.match(text, /## File: src\/a\.ts \(changed\)/)
+  assert.match(text, /export const a = 42 \/\/ edited/)
+  assert.equal(onlyFile(fake).seenVersion, 'v9')
+})
+
+test('an explicit update_note re-delivers a file body even when its bytes did not change', async () => {
+  const fake = await setup()
+  fake.setProjection({ docs: [], sawCompaction: true })
+  await fake.provided.get(SERVICE_KEY).addFile(SESSION_ID, 'src/a.ts')
+  const first = await preStep(fake)
+  surfaceVisible(fake, first.messages[1])
+
+  const item = onlyFile(fake)
+  await fake.tool().execute({ action: 'update_note', itemId: item.id }, execFor(fake, 'call-explicit'))
+  const again = await preStep(fake, { turn: 2 })
+  assert.equal(again.messages.length, 2)
+  assert.match(again.messages[1].content[0].text, /## File: src\/a\.ts \(changed\)/)
+  assert.match(again.messages[1].content[0].text, /export const a = 1/)
+  assert.doesNotMatch(again.messages[1].content[0].text, /changed on disk; call context_guard with update_note for this item/)
+  assert.equal((await preStep(fake, { turn: 3 })).messages.length, 1, 'the explicit body delivers once')
 })
 
 test('a same-bytes rewrite restamps silently and a second edit still reports', async () => {
@@ -667,7 +800,8 @@ test('a same-bytes rewrite restamps silently and a second edit still reports', a
   fake.ctx.fs.writeFile('/repo/src/a.ts', { version: 'v4', size: 21, text: 'export const a = 1\n//' })
   const edited = await preStep(fake, { turn: 3 })
   assert.equal(edited.messages.length, 2)
-  assert.match(edited.messages[1].content[0].text, /## File: src\/a\.ts \(changed\)/)
+  assert.match(edited.messages[1].content[0].text, /File src\/a\.ts \(file:[0-9a-f-]+\) changed on disk; call context_guard with update_note/)
+  assert.ok(!edited.messages[1].content[0].text.includes('## File: src/a.ts (changed)'))
 })
 
 test('a deleted mounted file is reported once, not on every step', async () => {
@@ -681,7 +815,7 @@ test('a deleted mounted file is reported once, not on every step', async () => {
   const gone = await preStep(fake, { turn: 2 })
   assert.equal(gone.messages.length, 2)
   assert.match(gone.messages[1].content[0].text, /changed on disk/)
-  assert.match(gone.messages[1].content[0].text, /\[plan-guard: file unreadable: /)
+  assert.ok(!gone.messages[1].content[0].text.includes('[plan-guard: file unreadable:'), 'the notice carries no failure body')
   assert.equal(onlyFile(fake).seenVersion, 'missing')
 
   const again = await preStep(fake, { turn: 3 })
@@ -689,7 +823,8 @@ test('a deleted mounted file is reported once, not on every step', async () => {
 
   fake.ctx.fs.writeFile('/repo/src/a.ts', { version: 'v5', size: 19, text: 'export const a = 1' })
   const back = await preStep(fake, { turn: 4 })
-  assert.match(back.messages[1].content[0].text, /export const a = 1/, 'the file coming back is a change again')
+  assert.match(back.messages[1].content[0].text, /changed on disk/, 'the file coming back is a notice again')
+  assert.ok(!back.messages[1].content[0].text.includes('export const a = 1'))
 })
 
 test('a changed file shows up in the tool list before its delivery', async () => {
@@ -709,8 +844,8 @@ test('a changed file shows up in the tool list before its delivery', async () =>
   assert.match(listed.text, /mounted/)
 })
 
-test('refreshChangedFiles off skips the probe entirely', async () => {
-  const fake = await setup({ refreshChangedFiles: false })
+test('refreshMode off skips the probe entirely but explicit update still delivers', async () => {
+  const fake = await setup({ refreshMode: 'off' })
   fake.setProjection({ docs: [], sawCompaction: true })
   await fake.provided.get(SERVICE_KEY).addFile(SESSION_ID, 'src/a.ts')
   const first = await preStep(fake)
@@ -722,6 +857,37 @@ test('refreshChangedFiles off skips the probe entirely', async () => {
   const next = await preStep(fake, { turn: 2 })
   assert.equal(next.messages.length, 1, 'a changed file is not reported')
   assert.equal(fake.ctx.fs.counts.stat, stats, 'and no stat happens')
+
+  // An explicit request bypasses the digest check: the operation reads the file,
+  // journals a change, and the next step delivers its body even in off mode.
+  const item = onlyFile(fake)
+  const updated = await fake.tool().execute({ action: 'update_note', itemId: item.id }, execFor(fake, 'call-off-update'))
+  assert.match(updated.text, /available to you from the next step/)
+  assert.equal(fake.ctx.fs.counts.stat, stats + 2, 'the explicit update stats twice: once for the sight, once in readStoredFile')
+  const delivered = await preStep(fake, { turn: 3 })
+  assert.equal(delivered.messages.length, 2)
+  assert.match(delivered.messages[1].content[0].text, /## File: src\/a\.ts \(changed\)/)
+  assert.match(delivered.messages[1].content[0].text, /export const a = 42 \/\/ edited/)
+  assert.equal(onlyFile(fake).seenVersion, 'v9')
+})
+
+test('the deprecated refreshChangedFiles alias still maps to the old modes', async () => {
+  const full = await setup({ refreshChangedFiles: true })
+  full.setProjection({ docs: [], sawCompaction: true })
+  await full.provided.get(SERVICE_KEY).addFile(SESSION_ID, 'src/a.ts')
+  const first = await preStep(full)
+  surfaceVisible(full, first.messages[1])
+  full.ctx.fs.writeFile('/repo/src/a.ts', { version: 'v9', size: 25, text: 'export const a = 42 // edited' })
+  const changed = await preStep(full, { turn: 2 })
+  assert.match(changed.messages[1].content[0].text, /## File: src\/a\.ts \(changed\)/)
+
+  const off = await setup({ refreshChangedFiles: false })
+  off.setProjection({ docs: [], sawCompaction: true })
+  await off.provided.get(SERVICE_KEY).addFile(SESSION_ID, 'src/a.ts')
+  const quiet = await preStep(off)
+  surfaceVisible(off, quiet.messages[1])
+  off.ctx.fs.writeFile('/repo/src/a.ts', { version: 'v9', size: 25, text: 'export const a = 42 // edited' })
+  assert.equal((await preStep(off, { turn: 2 })).messages.length, 1)
 })
 
 test('an unapproved plan is never injected, folded from real session events', async () => {
@@ -856,12 +1022,13 @@ test('a plan longer than the old storage cap is kept and injected whole', async 
   assert.match(result.messages[1].content[0].text, /PLAN TAIL MARKER/)
 })
 
-test('deprecated cap fields activate with a warning instead of failing', async () => {
+test('deprecated cap fields and the refresh alias activate with a warning', async () => {
   const fake = fakeContext()
   const warnings = []
   fake.ctx.logger = { debug() {}, warn(message) { warnings.push(message) }, error() {} }
-  await apply(fake.ctx, { defaultPolicy: 'allow-all', maxTotalChars: 5000, maxCharsPerNote: 2000 })
+  await apply(fake.ctx, { defaultPolicy: 'allow-all', maxTotalChars: 5000, maxCharsPerNote: 2000, refreshChangedFiles: true })
   assert.ok(fake.tool(), 'the plugin still registers its tool')
   assert.equal(warnings.filter(line => /deprecated config field/.test(line)).length, 1)
   assert.match(warnings.join(' '), /maxTotalChars/)
+  assert.match(warnings.join(' '), /refreshChangedFiles/)
 })

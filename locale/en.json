@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Guarded context",
-    "description": "Pin plans, notes, and files so they stay model-visible across context compaction and after every change."
+    "description": "Pin plans, notes, and files so they stay model-visible across context compaction. Disk changes arrive as a one-line notice; refresh pinned files or edit notes from the drawer."
   }
 }

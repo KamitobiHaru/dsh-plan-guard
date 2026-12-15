@@ -49,8 +49,18 @@ test('config defaults and validation', () => {
   assert.equal(defaults.defaultPolicy, 'ask')
   assert.equal(defaults.maxItems, 0)
   assert.equal(defaults.allowOutsideWorkspace, false)
-  assert.equal(defaults.refreshChangedFiles, true)
-  assert.ok(t.validateConfig({ refreshChangedFiles: 'yes' }).issues)
+  assert.equal(defaults.refreshMode, 'notice', 'disk changes are notice-only by default')
+  assert.equal(defaults.refreshChangedFiles, undefined, 'the old boolean field is gone')
+  assert.ok(t.validateConfig({ refreshMode: 'sometimes' }).issues)
+  assert.equal(t.validateConfig({ refreshMode: 'full' }).value.refreshMode, 'full')
+  assert.equal(t.validateConfig({ refreshMode: 'off' }).value.refreshMode, 'off')
+  assert.equal(t.validateConfig({ refreshChangedFiles: true }).value.refreshMode, 'full', 'legacy true maps to full')
+  assert.equal(t.validateConfig({ refreshChangedFiles: false }).value.refreshMode, 'off', 'legacy false maps to off')
+  assert.equal(
+    t.validateConfig({ refreshChangedFiles: false, refreshMode: 'notice' }).value.refreshMode,
+    'notice',
+    'an explicit refreshMode wins over the legacy alias',
+  )
   assert.equal(defaults.maxCharsPerNote, undefined, 'the injection caps are gone, not reinterpreted')
   assert.equal(defaults.maxTotalChars, undefined)
 
@@ -58,8 +68,13 @@ test('config defaults and validation', () => {
   // never surfaced as issues, and never copied into the resolved config.
   const stale = t.validateConfig({ maxCharsPerPlan: 1, maxCharsPerFile: 2, maxCharsPerNote: 3, maxTotalChars: 4 })
   assert.equal(stale.issues, undefined)
-  assert.deepEqual([...t.DEPRECATED_CONFIG_FIELDS], ['maxCharsPerPlan', 'maxCharsPerFile', 'maxCharsPerNote', 'maxTotalChars'])
+  assert.deepEqual([...t.DEPRECATED_CONFIG_FIELDS], [
+    'maxCharsPerPlan', 'maxCharsPerFile', 'maxCharsPerNote', 'maxTotalChars', 'refreshChangedFiles',
+  ])
   for (const field of t.DEPRECATED_CONFIG_FIELDS) assert.equal(stale.value[field], undefined)
+  const staleAlias = t.validateConfig({ refreshChangedFiles: true })
+  assert.equal(staleAlias.issues, undefined, 'the alias stays accepted')
+  assert.equal(staleAlias.value.refreshChangedFiles, undefined, 'and is not copied into the config')
   assert.ok(t.validateConfig({ defaultPolicy: 'nope' }).issues)
   assert.equal(t.validateConfig({ maxItems: 0 }).value.maxItems, 0)
   assert.ok(t.validateConfig({ maxItems: -1 }).issues)
@@ -161,6 +176,18 @@ test('permission matrix and item lock', () => {
   assert.equal(decide('deny-all', 'add'), 'deny')
   assert.equal(decide('allow-all', 'unmount', { locked: true }), 'deny')
   assert.equal(decide('allow-all', 'mount', { locked: true }), 'deny')
+  // An update is a model change like a mount: `allow-mount` permits it,
+  // `allow-unmount` asks, and a locked item is always denied.
+  assert.equal(decide('ask', 'update'), 'ask')
+  assert.equal(decide('allow-mount', 'update'), 'allow')
+  assert.equal(decide('allow-unmount', 'update'), 'ask')
+  assert.equal(decide('allow-all', 'update'), 'allow')
+  assert.equal(decide('deny-all', 'update'), 'deny')
+  assert.equal(decide('allow-all', 'update', { locked: true }), 'deny')
+  assert.equal(decide('allow-mount', 'update', { locked: true }), 'deny')
+  const card = t.permissionQuestion('update', { kind: 'note', title: 'N', text: 'new body' }, cfg)
+  assert.match(card.question, /allow the model to update this note\?/i)
+  assert.match(card.detail, /Action \/ 动作: update \/ 更新/)
 })
 
 test('tool argument validation enforces per-action fields', () => {
@@ -169,6 +196,16 @@ test('tool argument validation enforces per-action fields', () => {
   assert.equal(t.validateToolArgs({ action: 'add_file', path: 'a.ts' }, cfg).path, 'a.ts')
   assert.equal(t.validateToolArgs({ action: 'add_note', text: 'hello', title: 'T' }, cfg).title, 'T')
   assert.equal(t.validateToolArgs({ action: 'mount', itemId: 'file:x' }, cfg).itemId, 'file:x')
+  assert.deepEqual(
+    t.validateToolArgs({ action: 'update_note', itemId: 'file:x' }, cfg),
+    { action: 'update_note', itemId: 'file:x' },
+    'a file refresh takes no text',
+  )
+  assert.deepEqual(
+    t.validateToolArgs({ action: 'update_note', itemId: 'note:n', text: 'new body' }, cfg),
+    { action: 'update_note', itemId: 'note:n', text: 'new body' },
+    'a note refresh carries its replacement text',
+  )
 
   assert.throws(() => t.validateToolArgs({ action: 'add_file' }, cfg))
   assert.throws(() => t.validateToolArgs({ action: 'add_note', text: '   ' }, cfg))
@@ -176,6 +213,9 @@ test('tool argument validation enforces per-action fields', () => {
   assert.throws(() => t.validateToolArgs({ action: 'remove', itemId: 'x' }, cfg))
   assert.throws(() => t.validateToolArgs({ action: 'list', itemId: 'x' }, cfg))
   assert.throws(() => t.validateToolArgs({ action: 'add_file', path: 'a.ts', text: 'x' }, cfg))
+  assert.throws(() => t.validateToolArgs({ action: 'update_note', text: 'new body' }, cfg), /itemId/)
+  assert.throws(() => t.validateToolArgs({ action: 'update_note', itemId: 'x', text: '   ' }, cfg), /text/)
+  assert.throws(() => t.validateToolArgs({ action: 'update_note', itemId: 'x', title: 'T' }, cfg), /not valid/)
 })
 
 test('injection composition includes mounted plans, notes, and files', () => {
@@ -709,7 +749,7 @@ test('incremental update reports removals as one sentence and adds content', () 
   assert.equal(update.removed.length, 2)
 })
 
-test('incremental update re-sends a changed file under a (changed) heading', () => {
+test('notice mode names a changed file without re-sending its body', () => {
   const cfg = baseConfig()
   const rec = record({
     items: {
@@ -730,9 +770,10 @@ test('incremental update re-sends a changed file under a (changed) heading', () 
   })
   assert.ok(update)
   assert.match(update.text, /## Note: Quiet/)
-  assert.match(update.text, /File src\/a\.ts \(file:f1\) changed on disk; the section below is its current content\./)
-  assert.match(update.text, /## File: src\/a\.ts \(changed\)/)
-  assert.match(update.text, /export const a = 2/)
+  assert.match(update.text, /File src\/a\.ts \(file:f1\) changed on disk; call context_guard with update_note for this item to receive its current content\./)
+  assert.match(update.text, /call context_guard with update_note for that item to receive its new body/)
+  assert.ok(!/## File: src\/a\.ts \(changed\)/.test(update.text), 'no full body follows the notice')
+  assert.ok(!update.text.includes('export const a = 2'), 'the new bytes are not delivered unasked')
   assert.deepEqual(update.changed, ['file:f1'])
   assert.deepEqual(update.added, ['note:n1'])
 
@@ -745,6 +786,82 @@ test('incremental update re-sends a changed file under a (changed) heading', () 
     contents: {},
   })
   assert.equal(dropped, undefined, 'a change to an unmounted item reports nothing')
+})
+
+test('notice mode delivers a changed file body when update_note asked explicitly', () => {
+  const cfg = baseConfig()
+  const rec = record({
+    items: {
+      'file:f1': fileItem('file:f1', { displayPath: 'src/a.ts', size: 19, seenVersion: 'v1', seenDigest: 'old' }),
+    },
+  })
+  const pending = t.applyPending(undefined, {
+    action: 'changed', key: 'file:f1', kind: 'file', id: 'file:f1',
+    label: 'src/a.ts', explicitBody: true,
+  })
+  const update = t.composeUpdate({
+    pending,
+    record: rec,
+    docs: [],
+    config: cfg,
+    sawCompaction: true,
+    contents: { 'file:f1': { text: 'export const a = 2', truncated: false } },
+  })
+  assert.ok(update)
+  assert.match(update.text, /## File: src\/a\.ts \(changed\)/)
+  assert.match(update.text, /export const a = 2/)
+  assert.doesNotMatch(update.text, /call context_guard with update_note for this item/)
+  assert.deepEqual(update.changed, ['file:f1'])
+})
+
+test('full mode keeps re-sending a changed file under a (changed) heading', () => {
+  const cfg = { ...baseConfig(), refreshMode: 'full' }
+  const rec = record({
+    items: { 'file:f1': fileItem('file:f1', { displayPath: 'src/a.ts', size: 19, seenVersion: 'v1', seenDigest: 'old' }) },
+  })
+  const pending = t.applyPending(undefined, {
+    action: 'changed', key: 'file:f1', kind: 'file', id: 'file:f1', label: 'src/a.ts',
+  })
+  const update = t.composeUpdate({
+    pending,
+    record: rec,
+    docs: [],
+    config: cfg,
+    sawCompaction: true,
+    contents: { 'file:f1': { text: 'export const a = 2', truncated: false } },
+  })
+  assert.ok(update)
+  assert.match(update.text, /File src\/a\.ts \(file:f1\) changed on disk; the section below is its current content\./)
+  assert.match(update.text, /## File: src\/a\.ts \(changed\)/)
+  assert.match(update.text, /export const a = 2/)
+  assert.match(update.text, /Content below is complete; nothing here is truncated or left out\./)
+  assert.deepEqual(update.changed, ['file:f1'])
+})
+
+test('a changed note is delivered in full so update_note is not silently dropped', () => {
+  for (const refreshMode of ['notice', 'full', 'off']) {
+    const update = t.composeUpdate({
+      pending: { added: {}, changed: { 'note:n1': { kind: 'note', id: 'note:n1', label: 'Renamed note' } }, removed: {} },
+      record: record({ items: { 'note:n1': noteItem('note:n1', { title: 'Renamed note', text: 'the new text' }) } }),
+      docs: [],
+      config: { ...baseConfig(), refreshMode },
+      sawCompaction: true,
+      contents: {},
+    })
+    assert.ok(update, `mode ${refreshMode} must deliver a changed note`)
+    assert.match(update.text, /## Note: Renamed note \(changed\)/)
+    assert.match(update.text, /the new text/)
+    assert.deepEqual(update.changed, ['note:n1'], 'the note id is returned so clear() drops the journal')
+  }
+  const dropped = t.composeUpdate({
+    pending: { added: {}, changed: { 'note:n1': { kind: 'note', id: 'note:n1', label: 'Renamed note' } }, removed: {} },
+    record: record({ items: { 'note:n1': noteItem('note:n1', { mounted: false }) } }),
+    docs: [],
+    config: baseConfig(),
+    sawCompaction: true,
+    contents: {},
+  })
+  assert.equal(dropped, undefined, 'a change to an unmounted note reports nothing')
 })
 
 test('withChanged overlays detected file changes onto the journal', () => {

@@ -93,10 +93,17 @@ window.__ModuleLoader__.load({
         'items.mounted': 'Mounted',
         'items.unmounted': 'Unmounted',
         'items.locked': 'Locked',
-        'items.changed': 'Changed on disk',
+        'items.changedFile': 'File changed on disk',
+        'items.changedNote': 'Note changed',
         'items.unlocked': 'Unlocked',
         'items.lock': 'Lock',
         'items.unlock': 'Unlock',
+        'items.refresh': 'Refresh',
+        'items.edit': 'Edit',
+        'items.update': 'Save',
+        'items.updateConfirm': 'Confirm overwrite',
+        'items.updateCancel': 'Cancel',
+        'items.updateText': 'Note text',
         'items.delete': 'Delete',
         'items.deleteConfirm': 'Confirm delete',
         'items.cancel': 'Cancel',
@@ -172,10 +179,17 @@ window.__ModuleLoader__.load({
         'items.mounted': '已挂载',
         'items.unmounted': '未挂载',
         'items.locked': '已锁定',
-        'items.changed': '磁盘已改动',
+        'items.changedFile': '磁盘文件已改动',
+        'items.changedNote': '备注已修改',
         'items.unlocked': '未锁定',
         'items.lock': '锁定',
         'items.unlock': '解锁',
+        'items.refresh': '刷新',
+        'items.edit': '编辑',
+        'items.update': '保存',
+        'items.updateConfirm': '确认覆盖',
+        'items.updateCancel': '取消',
+        'items.updateText': '备注正文',
         'items.delete': '删除',
         'items.deleteConfirm': '确认删除',
         'items.cancel': '取消',
@@ -841,6 +855,7 @@ window.__ModuleLoader__.load({
         remoteMethod('setMounted', [stringParameter('sessionId'), stringParameter('itemId'), booleanParameter('mounted')]),
         remoteMethod('setLock', [stringParameter('sessionId'), stringParameter('itemId'), booleanParameter('locked')]),
         remoteMethod('removeItem', [stringParameter('sessionId'), stringParameter('itemId')]),
+        remoteMethod('updateItem', [stringParameter('sessionId'), stringParameter('itemId'), plainStringParameter('text')]),
         remoteMethod('content', [stringParameter('sessionId'), stringParameter('id')]),
       ],
     }
@@ -1005,7 +1020,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function ItemRow({ item, busy, expanded, preview, titleRef, deleteConfirm, onToggle, onLock, onDelete, onConfirmDelete, onCancelDelete, onExpand, onOpenViewer, t }) {
+    function ItemRow({ item, busy, expanded, preview, titleRef, deleteConfirm, updateConfirm, updatePhase, updateText, onToggle, onLock, onUpdate, onAskUpdate, onConfirmUpdate, onCancelUpdate, onUpdateText, onDelete, onConfirmDelete, onCancelDelete, onExpand, onOpenViewer, t }) {
       const stateLabel = item.mounted ? t('items.mounted') : t('items.unmounted')
       const size = item.kind === 'file'
         ? t('items.bytes').replace('{size}', String(item.size ?? 0))
@@ -1013,7 +1028,9 @@ window.__ModuleLoader__.load({
       const state = [
         stateLabel,
         item.locked ? t('items.locked') : undefined,
-        item.kind === 'file' && item.changedPending === true ? t('items.changed') : undefined,
+        item.changedPending === true
+          ? (item.kind === 'file' ? t('items.changedFile') : t('items.changedNote'))
+          : undefined,
       ].filter(part => typeof part === 'string' && part !== '').join(' · ')
       const meta = t('items.meta')
         .replace('{kind}', item.kind === 'file' ? t('items.kindFile') : t('items.kindNote'))
@@ -1051,12 +1068,44 @@ window.__ModuleLoader__.load({
                 type: 'button', className: 'pg-btn', disabled: busy,
                 onClick: onOpenViewer,
               }, t('items.openViewer')),
+              item.kind === 'file' || item.kind === 'note'
+                ? h('button', {
+                  type: 'button', className: 'pg-btn', disabled: busy,
+                  onClick: onUpdate,
+                }, t(item.kind === 'file' ? 'items.refresh' : 'items.edit'))
+                : null,
               deleteConfirm
                 ? h(React.Fragment, null,
                   h('button', { type: 'button', className: 'pg-btn pg-btn-danger', disabled: busy, onClick: onConfirmDelete }, t('items.deleteConfirm')),
                   h('button', { type: 'button', className: 'pg-btn', disabled: busy, onClick: onCancelDelete }, t('items.cancel')))
                 : h('button', { type: 'button', className: 'pg-btn pg-btn-danger', disabled: busy, onClick: onDelete }, t('items.delete')),
             ),
+            updateConfirm
+              ? h('div', { className: 'pg-form' },
+                h('textarea', {
+                  className: 'pg-textarea', value: updateText,
+                  'aria-label': t('items.updateText'),
+                  onChange: event => onUpdateText(event.target.value),
+                }),
+                h('div', { className: 'pg-actions' },
+                  updatePhase === 'overwrite'
+                    ? h('button', {
+                      type: 'button', className: 'pg-btn pg-btn-danger',
+                      disabled: busy || String(updateText ?? '').trim() === '',
+                      onClick: onConfirmUpdate,
+                    }, t('items.updateConfirm'))
+                    : h('button', {
+                      type: 'button', className: 'pg-btn pg-btn-primary',
+                      disabled: busy || String(updateText ?? '').trim() === '',
+                      onClick: onAskUpdate,
+                    }, t('items.update')),
+                  h('button', {
+                    type: 'button', className: 'pg-btn', disabled: busy,
+                    onClick: onCancelUpdate,
+                  }, t('items.updateCancel')),
+                ),
+              )
+              : null,
           ),
         ),
         preview === undefined ? null : preview,
@@ -1110,6 +1159,11 @@ window.__ModuleLoader__.load({
       const [noteText, setNoteText] = React.useState('')
       const [filePath, setFilePath] = React.useState('')
       const [deleteConfirm, setDeleteConfirm] = React.useState(undefined)
+      // One editor at a time. `updateConfirm` is `{ id, phase }`: 'edit' shows
+      // the draft textarea, 'overwrite' is the two-step confirmation before a
+      // note body is replaced. A file refresh needs no editor or confirmation.
+      const [updateText, setUpdateText] = React.useState('')
+      const [updateConfirm, setUpdateConfirm] = React.useState(undefined)
       const titleRefs = React.useRef(new Map())
       const contentRequest = React.useRef(0)
 
@@ -1225,6 +1279,27 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const beginUpdate = async (id) => {
+        setError(undefined)
+        setUpdateConfirm({ id, phase: 'edit' })
+        setUpdateText('')
+        try {
+          const value = await callRemote(() => api.readContent(id))
+          setUpdateText(String(value?.text ?? ''))
+        } catch (failure) {
+          setError(failure instanceof Error ? failure.message : String(failure))
+        }
+      }
+
+      const submitUpdate = async (id, text) => {
+        const result = await run(`update:${id}`, () => api.updateItem(id, text))
+        if (result.ok === true) {
+          setUpdateText('')
+          setUpdateConfirm(undefined)
+        }
+        return result
+      }
+
       const submitFile = async () => {
         const result = await run('add-file', () => api.addFile(filePath))
         if (result.ok === true) {
@@ -1263,11 +1338,26 @@ window.__ModuleLoader__.load({
         key: item.id,
         item,
         t,
-        busy: busy === `item:${item.id}`,
+        busy: busy === `item:${item.id}` || busy === `update:${item.id}`,
         expanded: expanded === item.id,
         titleRef: attachTitle(item.id),
         preview: previewFor(item.id),
         deleteConfirm: deleteConfirm === item.id,
+        updateConfirm: updateConfirm !== undefined && updateConfirm.id === item.id,
+        updatePhase: updateConfirm !== undefined && updateConfirm.id === item.id
+          ? updateConfirm.phase
+          : undefined,
+        updateText,
+        // Files need one click: re-read on the Host, no editor. Notes open an
+        // inline editor prefilled from content(), then a Save → Confirm step.
+        onUpdate: () => {
+          if (item.kind === 'file') { void submitUpdate(item.id, ''); return }
+          void beginUpdate(item.id)
+        },
+        onAskUpdate: () => setUpdateConfirm({ id: item.id, phase: 'overwrite' }),
+        onConfirmUpdate: () => { void submitUpdate(item.id, updateText) },
+        onCancelUpdate: () => { setUpdateConfirm(undefined); setUpdateText(''); setError(undefined) },
+        onUpdateText: value => setUpdateText(value),
         onToggle: value => { void run(`item:${item.id}`, () => api.setMounted(item.id, value)) },
         onLock: value => { void run(`item:${item.id}`, () => api.setLock(item.id, value)) },
         onDelete: () => setDeleteConfirm(item.id),
@@ -1427,6 +1517,7 @@ window.__ModuleLoader__.load({
             setMounted: (itemId, mounted) => remote.setMounted(sessionId, itemId, mounted),
             setLock: (itemId, locked) => remote.setLock(sessionId, itemId, locked),
             removeItem: itemId => remote.removeItem(sessionId, itemId),
+            updateItem: (itemId, text) => remote.updateItem(sessionId, itemId, text),
             readContent: id => remote.content(sessionId, id),
           },
         }),
